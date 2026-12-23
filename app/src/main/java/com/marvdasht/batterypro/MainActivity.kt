@@ -163,13 +163,12 @@ class MainActivity : ComponentActivity() {
         val power = if (current != null && voltage != null) abs(current / 1000f * voltage) else null
         val mah = if (counter != Int.MIN_VALUE && counter > 0) counter / 1000f else null
 
-        val maxCurrentRaw = intent.getIntExtra(BatteryManager.EXTRA_MAX_CHARGING_CURRENT, -1)
-        val maxVoltageRaw = intent.getIntExtra(BatteryManager.EXTRA_MAX_CHARGING_VOLTAGE, -1)
+        val maxCurrentRaw = intent.getIntExtra("max_charging_current", -1)
+        val maxVoltageRaw = intent.getIntExtra("max_charging_voltage", -1)
         val maxCurrent = if (maxCurrentRaw > 0) maxCurrentRaw / 1000f else null
         val maxVoltage = if (maxVoltageRaw > 0) maxVoltageRaw / 1000000f else null
         val cycles = if (Build.VERSION.SDK_INT >= 34) {
-            manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CYCLE_COUNT)
-                .takeIf { it >= 0 && it != Int.MIN_VALUE }
+            intent.getIntExtra("android.os.extra.CYCLE_COUNT", -1).takeIf { it >= 0 }
         } else null
 
         val estimate = when {
