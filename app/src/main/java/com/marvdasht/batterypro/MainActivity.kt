@@ -154,9 +154,12 @@ class MainActivity : ComponentActivity() {
             lastChargeCounterUah = counter
             lastCounterTimeMs = now
         }
-        val current = sensorCurrentMa ?: derivedCurrentMa
+        val averageRaw = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+        val averageCurrentMa = if (averageRaw != Int.MIN_VALUE && averageRaw != 0) averageRaw / 1000f else null
+        val current = sensorCurrentMa ?: averageCurrentMa ?: derivedCurrentMa
         val currentSource = when {
-            sensorCurrentMa != null -> "اندازه‌گیری مستقیم حسگر"
+            sensorCurrentMa != null -> "اندازه‌گیری مستقیم حسگر لحظه‌ای"
+            averageCurrentMa != null -> "میانگین جریان گزارش‌شده توسط سیستم"
             derivedCurrentMa != null -> "برآورد از تغییر ظرفیت باتری"
             else -> "حسگر جریان در دسترس نیست"
         }
@@ -174,8 +177,9 @@ class MainActivity : ComponentActivity() {
         val estimate = when {
             statusCode == BatteryManager.BATTERY_STATUS_FULL -> "شارژ کامل"
             charging -> {
-                val seconds = manager.computeChargeTimeRemaining()
-                if (seconds > 0) "حدود ${seconds / 3600} ساعت و ${(seconds % 3600) / 60} دقیقه تا تکمیل"
+                val millis = manager.computeChargeTimeRemaining()
+                val seconds = millis / 1000L
+                if (millis > 0) "حدود ${seconds / 3600} ساعت و ${(seconds % 3600) / 60} دقیقه تا تکمیل"
                 else "در حال شارژ؛ زمان تخمین در دسترس نیست"
             }
             current != null && current < 0f && mah != null && abs(current) > 1f -> {
