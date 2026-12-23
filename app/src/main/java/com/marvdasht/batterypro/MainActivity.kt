@@ -212,6 +212,25 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
     var history by remember { mutableStateOf(listOf<BatterySample>()) }
+    var chargeTarget by rememberSaveable { mutableIntStateOf(80) }
+    var temperatureLimit by rememberSaveable { mutableIntStateOf(42) }
+    var alertMessage by remember { mutableStateOf<String?>(null) }
+    var alertedCondition by remember { mutableStateOf("") }
+    LaunchedEffect(info.level, info.temperature, info.charging, chargeTarget, temperatureLimit) {
+        val condition = when {
+            info.temperature != null && info.temperature >= temperatureLimit ->
+                "دمای باتری به ${number(info.temperature)} درجه رسیده است. شارژ را متوقف کنید و اجازه دهید گوشی خنک شود."
+            info.charging && info.level >= chargeTarget ->
+                "شارژ باتری به هدف ${chargeTarget}٪ رسید. در صورت تمایل شارژر را جدا کنید."
+            else -> ""
+        }
+        if (condition.isEmpty()) {
+            alertedCondition = ""
+        } else if (condition != alertedCondition) {
+            alertedCondition = condition
+            alertMessage = condition
+        }
+    }
     LaunchedEffect(info.level, info.currentMa, info.powerW, info.temperature) {
         if (info.status != "در حال دریافت اطلاعات") {
             history = (history + BatterySample(info.level, info.currentMa, info.powerW)).takeLast(60)
@@ -220,6 +239,19 @@ private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Panel, primary = Cyan, onBackground = White, onSurface = White)) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Box(Modifier.fillMaxSize().background(Bg)) {
+                if (alertMessage != null) {
+                    AlertDialog(
+                        onDismissRequest = { alertMessage = null },
+                        confirmButton = {
+                            TextButton(onClick = { alertMessage = null }) { Text("متوجه شدم") }
+                        },
+                        title = { Text("هشدار هوشمند باتری", fontWeight = FontWeight.Bold) },
+                        text = { Text(alertMessage ?: "") },
+                        containerColor = Panel,
+                        titleContentColor = White,
+                        textContentColor = Muted
+                    )
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
@@ -237,6 +269,14 @@ private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
                         }
                     }
                     item { BatteryHero(info) }
+                    item {
+                        SmartToolsPanel(
+                            chargeTarget = chargeTarget,
+                            temperatureLimit = temperatureLimit,
+                            onChargeTargetChange = { chargeTarget = it },
+                            onTemperatureLimitChange = { temperatureLimit = it }
+                        )
+                    }
                     item { Text("وضعیت لحظه‌ای", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = White) }
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -305,6 +345,43 @@ private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SmartToolsPanel(
+    chargeTarget: Int,
+    temperatureLimit: Int,
+    onChargeTargetChange: (Int) -> Unit,
+    onTemperatureLimitChange: (Int) -> Unit
+) {
+    InfoPanel("ابزارهای هوشمند و محافظت") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("یادآور شارژ", color = White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text("$chargeTarget٪", color = Green, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = chargeTarget.toFloat(),
+            onValueChange = { onChargeTargetChange((it / 5f).roundToInt() * 5) },
+            valueRange = 50f..100f,
+            steps = 9,
+            colors = SliderDefaults.colors(thumbColor = Cyan, activeTrackColor = Cyan)
+        )
+        Text("وقتی شارژ در حال افزایش به این حد برسد، هشدار نمایش داده می‌شود.", color = Muted, fontSize = 10.sp)
+        Divider(color = Color(0xFF26384B))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("حد هشدار دمای باتری", color = White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text("$temperatureLimit °C", color = Orange, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = temperatureLimit.toFloat(),
+            onValueChange = { onTemperatureLimitChange(it.roundToInt()) },
+            valueRange = 35f..50f,
+            steps = 14,
+            colors = SliderDefaults.colors(thumbColor = Orange, activeTrackColor = Orange)
+        )
+        Text("هشدار دمای بالا هنگام باز بودن برنامه؛ آستانه را متناسب با شرایط گوشی تنظیم کنید.", color = Muted, fontSize = 10.sp)
+        Text("این ابزارها یادآور هستند؛ برنامه به‌دلیل محدودیت‌های اندروید شارژ سخت‌افزاری را قطع نمی‌کند.", color = Muted, fontSize = 10.sp)
     }
 }
 
