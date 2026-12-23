@@ -5,9 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -17,8 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -28,6 +32,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -39,20 +49,30 @@ private val Green = Color(0xFF52E0A0)
 private val Muted = Color(0xFF91A4BA)
 private val White = Color(0xFFF2F7FC)
 private val Orange = Color(0xFFFFB45C)
+private fun number(value: Float, digits: Int = 1) = String.format(Locale.US, "%.${digits}f", value)
 
 data class BatteryInfo(
     val level: Int = 0, val status: String = "در حال دریافت اطلاعات",
     val plugged: String = "—", val temperature: Float? = null,
-    val voltage: Float? = null, val currentMa: Int? = null,
+    val voltage: Float? = null, val currentMa: Float? = null,
+    val currentSource: String = "در انتظار داده حسگر",
     val powerW: Float? = null, val technology: String = "—",
     val health: String = "—", val remainingMah: Float? = null,
+    val maxChargingCurrentMa: Float? = null, val maxChargingVoltage: Float? = null,
+    val cycleCount: Int? = null,
     val estimate: String = "پس از دریافت داده محاسبه می‌شود",
     val charging: Boolean = false
 )
 
+private data class BatterySample(val level: Int, val current: Float?, val power: Float?)
+
 class MainActivity : ComponentActivity() {
     private var info by mutableStateOf(BatteryInfo())
     private val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+    private var pollJob: Job? = null
+    private var lastChargeCounterUah: Int? = null
+    private var lastCounterTimeMs: Long = 0L
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             intent?.let { info = readBattery(it) }
@@ -70,9 +90,18 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         registerReceiver(receiver, batteryFilter, Context.RECEIVER_NOT_EXPORTED)
+        pollJob?.cancel()
+        pollJob = lifecycleScope.launch {
+            while (isActive) {
+                registerReceiver(null, batteryFilter)?.let { info = readBattery(it) }
+                delay(2000)
+            }
+        }
     }
 
     override fun onStop() {
+        pollJob?.cancel()
+        pollJob = null
         unregisterReceiver(receiver)
         super.onStop()
     }
@@ -83,7 +112,8 @@ class MainActivity : ComponentActivity() {
         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
         val percent = (level * 100f / scale).roundToInt().coerceIn(0, 100)
         val statusCode = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-        val charging = statusCode == BatteryManager.BATTERY_STATUS_CHARGING || statusCode == BatteryManager.BATTERY_STATUS_FULL
+        val charging = statusCode == BatteryManager.BATTERY_STATUS_CHARGING ||
+            statusCode == BatteryManager.BATTERY_STATUS_FULL
         val status = when (statusCode) {
             BatteryManager.BATTERY_STATUS_CHARGING -> "در حال شارژ"
             BatteryManager.BATTERY_STATUS_DISCHARGING -> "در حال مصرف"
@@ -102,21 +132,56 @@ class MainActivity : ComponentActivity() {
         val voltageRaw = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, Int.MIN_VALUE)
         val temp = if (tempRaw != Int.MIN_VALUE && tempRaw > 0) tempRaw / 10f else null
         val voltage = if (voltageRaw > 0) voltageRaw / 1000f else null
+
+        // CURRENT_NOW is in microamps. Zero is treated as unsupported, not as a real reading.
         val currentRaw = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-        val current = if (currentRaw != Int.MIN_VALUE && currentRaw != 0) currentRaw / 1000 else null
-        val power = if (current != null && voltage != null) abs(current / 1000f * voltage) else null
+        val sensorCurrentMa = if (currentRaw != Int.MIN_VALUE && currentRaw != 0) currentRaw / 1000f else null
+
+        // Fallback from the change in charge-counter (microamp-hours), clearly labelled as an estimate.
+        val now = SystemClock.elapsedRealtime()
         val counter = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-        val mah = if (counter > 0) counter / 1000f else null
+        var derivedCurrentMa: Float? = null
+        if (counter != Int.MIN_VALUE && counter >= 0) {
+            val previous = lastChargeCounterUah
+            val elapsed = now - lastCounterTimeMs
+            if (previous != null && elapsed in 500L..30000L) {
+                val deltaUah = counter - previous
+                if (abs(deltaUah) >= 1) {
+                    val candidate = deltaUah * 3600f / elapsed.toFloat()
+                    if (candidate.isFinite() && abs(candidate) <= 10000f) derivedCurrentMa = candidate
+                }
+            }
+            lastChargeCounterUah = counter
+            lastCounterTimeMs = now
+        }
+        val current = sensorCurrentMa ?: derivedCurrentMa
+        val currentSource = when {
+            sensorCurrentMa != null -> "اندازه‌گیری مستقیم حسگر"
+            derivedCurrentMa != null -> "برآورد از تغییر ظرفیت باتری"
+            else -> "حسگر جریان در دسترس نیست"
+        }
+        val power = if (current != null && voltage != null) abs(current / 1000f * voltage) else null
+        val mah = if (counter != Int.MIN_VALUE && counter > 0) counter / 1000f else null
+
+        val maxCurrentRaw = intent.getIntExtra(BatteryManager.EXTRA_MAX_CHARGING_CURRENT, -1)
+        val maxVoltageRaw = intent.getIntExtra(BatteryManager.EXTRA_MAX_CHARGING_VOLTAGE, -1)
+        val maxCurrent = if (maxCurrentRaw > 0) maxCurrentRaw / 1000f else null
+        val maxVoltage = if (maxVoltageRaw > 0) maxVoltageRaw / 1000000f else null
+        val cycles = if (Build.VERSION.SDK_INT >= 34) {
+            manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CYCLE_COUNT)
+                .takeIf { it >= 0 && it != Int.MIN_VALUE }
+        } else null
+
         val estimate = when {
             statusCode == BatteryManager.BATTERY_STATUS_FULL -> "شارژ کامل"
             charging -> {
                 val seconds = manager.computeChargeTimeRemaining()
-                if (seconds > 0) "حدود " + (seconds / 3600) + " ساعت و " + ((seconds % 3600) / 60) + " دقیقه تا تکمیل"
+                if (seconds > 0) "حدود ${seconds / 3600} ساعت و ${(seconds % 3600) / 60} دقیقه تا تکمیل"
                 else "در حال شارژ؛ زمان تخمین در دسترس نیست"
             }
-            current != null && current < 0 && mah != null -> {
+            current != null && current < 0f && mah != null && abs(current) > 1f -> {
                 val hours = mah / abs(current / 1000f)
-                if (hours.isFinite() && hours < 100) "حدود " + hours.roundToInt() + " ساعت تا تخلیه"
+                if (hours.isFinite() && hours < 100) "حدود ${hours.roundToInt()} ساعت تا تخلیه"
                 else "تخمین زمان در دسترس نیست"
             }
             else -> "تخمین زمان در دسترس نیست"
@@ -131,16 +196,23 @@ class MainActivity : ComponentActivity() {
             BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE -> "خطای نامشخص"
             else -> "گزارش نشده"
         }
-        return BatteryInfo(percent, status, plugged, temp, voltage, current, power,
-            intent.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY) ?: "—", health, mah, estimate, charging)
+        return BatteryInfo(
+            level = percent, status = status, plugged = plugged, temperature = temp,
+            voltage = voltage, currentMa = current, currentSource = currentSource,
+            powerW = power, technology = intent.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY) ?: "—",
+            health = health, remainingMah = mah, maxChargingCurrentMa = maxCurrent,
+            maxChargingVoltage = maxVoltage, cycleCount = cycles, estimate = estimate, charging = charging
+        )
     }
 }
 
 @Composable
 private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
-    var history by remember { mutableStateOf(listOf<Int>()) }
-    LaunchedEffect(info.level, info.status) {
-        if (info.status != "در حال دریافت اطلاعات") history = (history + info.level).takeLast(40)
+    var history by remember { mutableStateOf(listOf<BatterySample>()) }
+    LaunchedEffect(info.level, info.currentMa, info.powerW, info.temperature) {
+        if (info.status != "در حال دریافت اطلاعات") {
+            history = (history + BatterySample(info.level, info.currentMa, info.powerW)).takeLast(60)
+        }
     }
     MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Panel, primary = Cyan, onBackground = White, onSurface = White)) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -156,7 +228,9 @@ private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
                                 Text("باتری‌یار", fontSize = 27.sp, fontWeight = FontWeight.ExtraBold, color = White)
                                 Text("مرکز هوشمند پایش باتری", fontSize = 12.sp, color = Muted)
                             }
-                            Box(Modifier.size(44.dp).background(Panel2, CircleShape), contentAlignment = Alignment.Center) { Text("⚡", fontSize = 22.sp) }
+                            Box(Modifier.size(44.dp).background(Panel2, CircleShape), contentAlignment = Alignment.Center) {
+                                Text("⚡", fontSize = 22.sp)
+                            }
                         }
                     }
                     item { BatteryHero(info) }
@@ -164,48 +238,66 @@ private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                MetricCard("دما", info.temperature?.let { "%.1f °C".format(it) } ?: "ناموجود", "🌡", Modifier.weight(1f))
-                                MetricCard("ولتاژ", info.voltage?.let { "%.2f V".format(it) } ?: "ناموجود", "🔋", Modifier.weight(1f))
+                                MetricCard("دما", info.temperature?.let { "${number(it)} °C" } ?: "ناموجود", "🌡", Modifier.weight(1f))
+                                MetricCard("ولتاژ", info.voltage?.let { "${number(it, 2)} V" } ?: "ناموجود", "🔋", Modifier.weight(1f))
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                MetricCard("جریان", info.currentMa?.let { "$it mA" } ?: "ناموجود", "↯", Modifier.weight(1f))
-                                MetricCard("توان", info.powerW?.let { "%.2f W".format(it) } ?: "ناموجود", "⚡", Modifier.weight(1f))
+                                MetricCard("جریان لحظه‌ای", info.currentMa?.let { "${number(abs(it), 0)} mA" } ?: "ناموجود", "↯", Modifier.weight(1f))
+                                MetricCard("توان لحظه‌ای", info.powerW?.let { "${number(it, 2)} W" } ?: "ناموجود", "⚡", Modifier.weight(1f))
                             }
+                            Text("منبع جریان: ${info.currentSource} • نوسازی خودکار هر ۲ ثانیه", color = Muted, fontSize = 10.sp)
                         }
                     }
                     item {
                         InfoPanel("جزئیات باتری") {
-                            DetailRow("سلامت گزارش‌شده", info.health)
-                            DetailRow("فناوری", info.technology)
-                            DetailRow("ظرفیت باقی‌مانده", info.remainingMah?.let { "%.0f mAh".format(it) } ?: "ناموجود")
-                            DetailRow("منبع اتصال", info.plugged)
+                            DetailRow("وضعیت سلامت گزارش‌شده", info.health)
+                            DetailRow("فناوری باتری", info.technology)
+                            DetailRow("ظرفیت فعلی گزارش‌شده", info.remainingMah?.let { "${number(it, 0)} mAh" } ?: "ناموجود")
+                            DetailRow("حداکثر جریان ورودی اعلام‌شده", info.maxChargingCurrentMa?.let { "${number(it, 0)} mA" } ?: "ناموجود")
+                            DetailRow("حداکثر ولتاژ شارژ اعلام‌شده", info.maxChargingVoltage?.let { "${number(it, 2)} V" } ?: "ناموجود")
+                            DetailRow("چرخه شارژ", info.cycleCount?.let { "$it" } ?: "پشتیبانی‌نشده")
+                            DetailRow("نوع اتصال", info.plugged)
                         }
                     }
                     item {
                         InfoPanel("برآورد زمان") {
                             Text(info.estimate, color = Cyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text("این تخمین به داده‌هایی بستگی دارد که سخت‌افزار گوشی ارائه می‌کند.", color = Muted, fontSize = 11.sp)
+                            Text("زمان تخمینی است و به اطلاعاتی بستگی دارد که سیستم‌عامل و سخت‌افزار گوشی ارائه می‌کنند.", color = Muted, fontSize = 11.sp)
                         }
                     }
                     item {
-                        InfoPanel("روند سطح شارژ") {
-                            if (history.size >= 2) {
-                                BatteryChart(history)
-                                Text("نمونه‌های ثبت‌شده از زمان باز بودن برنامه", color = Muted, fontSize = 10.sp)
-                            } else {
-                                Text("برای نمایش روند، برنامه را باز نگه دارید تا نمونه‌های واقعی جمع‌آوری شوند.", color = Muted, fontSize = 12.sp)
-                                Spacer(Modifier.height(8.dp))
-                                BatteryChart(listOf(info.level, info.level))
-                            }
+                        InfoPanel("نمودار زنده سطح شارژ") {
+                            BatteryChart(history.map { it.level })
+                            Text("آخرین ${history.size} نمونه در زمان باز بودن برنامه", color = Muted, fontSize = 10.sp)
                         }
                     }
                     item {
-                        Button(onClick = refresh, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp),
+                        InfoPanel("نمودار جریان شارژ") {
+                            val values = history.mapNotNull { it.current }
+                            if (values.size >= 2) {
+                                ValueChart(values)
+                                Text("جریان بر اساس داده حسگر یا برآورد تغییر ظرفیت", color = Muted, fontSize = 10.sp)
+                            } else Text("در انتظار دریافت نمونه‌های معتبر جریان…", color = Muted, fontSize = 11.sp)
+                        }
+                    }
+                    item {
+                        InfoPanel("نمودار توان") {
+                            val values = history.mapNotNull { it.power }
+                            if (values.size >= 2) {
+                                ValueChart(values)
+                                Text("توان محاسبه‌شده از جریان و ولتاژ", color = Muted, fontSize = 10.sp)
+                            } else Text("برای محاسبه توان، جریان و ولتاژ معتبر لازم است.", color = Muted, fontSize = 11.sp)
+                        }
+                    }
+                    item {
+                        Button(onClick = refresh, modifier = Modifier.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(16.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Bg)) {
                             Text("به‌روزرسانی اطلاعات", fontWeight = FontWeight.Bold)
                         }
-                        Text("بدون تبلیغات • بدون نیاز به اینترنت • اطلاعات مستقیم از اندروید", color = Muted, fontSize = 10.sp,
-                            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
+                        Text("بدون تبلیغات • بدون نیاز به اینترنت • داده مستقیم از اندروید",
+                            color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
                     }
                 }
             }
@@ -215,12 +307,16 @@ private fun BatteryDashboard(info: BatteryInfo, refresh: () -> Unit) {
 
 @Composable
 private fun BatteryHero(info: BatteryInfo) {
-    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(26.dp), colors = CardDefaults.cardColors(containerColor = Panel)) {
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp, horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+    val progress by animateFloatAsState(info.level / 100f, animationSpec = tween(650), label = "battery-level")
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(26.dp),
+        colors = CardDefaults.cardColors(containerColor = Panel)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp, horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(142.dp), contentAlignment = Alignment.Center) {
                 Canvas(Modifier.fillMaxSize()) {
                     drawArc(Color(0xFF26384B), -90f, 360f, false, style = Stroke(11.dp.toPx(), cap = StrokeCap.Round))
-                    drawArc(if (info.level <= 20) Orange else Green, -90f, 360f * info.level / 100f, false, style = Stroke(11.dp.toPx(), cap = StrokeCap.Round))
+                    drawArc(if (info.level <= 20) Orange else Green, -90f, 360f * progress, false,
+                        style = Stroke(11.dp.toPx(), cap = StrokeCap.Round))
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("${info.level}%", fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, color = White)
@@ -229,7 +325,8 @@ private fun BatteryHero(info: BatteryInfo) {
             }
             Spacer(Modifier.width(18.dp))
             Column(Modifier.weight(1f)) {
-                Text(if (info.charging) "در حال شارژ" else "وضعیت باتری", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = White)
+                Text(if (info.charging) "در حال شارژ" else "وضعیت باتری",
+                    fontSize = 17.sp, fontWeight = FontWeight.Bold, color = White)
                 Spacer(Modifier.height(7.dp))
                 Text(info.status, color = if (info.charging) Green else Cyan, fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
@@ -271,8 +368,9 @@ private fun InfoPanel(title: String, content: @Composable ColumnScope.() -> Unit
 @Composable
 private fun DetailRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Muted, fontSize = 12.sp)
-        Text(value, color = White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        Text(value, color = White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End)
     }
 }
 
@@ -290,5 +388,25 @@ private fun BatteryChart(values: List<Int>) {
         }
         for (i in 0 until points.lastIndex) drawLine(Cyan, points[i], points[i + 1], 3.dp.toPx(), cap = StrokeCap.Round)
         points.forEach { drawCircle(Cyan, 3.dp.toPx(), it) }
+    }
+}
+
+@Composable
+private fun ValueChart(values: List<Float>) {
+    Canvas(Modifier.fillMaxWidth().height(82.dp)) {
+        if (values.size < 2) return@Canvas
+        val minValue = values.minOrNull() ?: 0f
+        val maxValue = values.maxOrNull() ?: 1f
+        val range = (maxValue - minValue).coerceAtLeast(1f)
+        val points = values.mapIndexed { index, value ->
+            Offset(size.width * index / (values.size - 1),
+                size.height - ((value - minValue) / range * (size.height * 0.82f) + size.height * 0.08f))
+        }
+        for (i in 0..3) {
+            val y = size.height * i / 3f
+            drawLine(Color(0xFF26384B), Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
+        }
+        for (i in 0 until points.lastIndex) drawLine(Green, points[i], points[i + 1], 2.5.dp.toPx(), cap = StrokeCap.Round)
+        points.forEach { drawCircle(Green, 2.5.dp.toPx(), it) }
     }
 }
